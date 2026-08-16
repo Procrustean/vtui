@@ -112,17 +112,18 @@ func TestSixelAdaptivePaletteQuality(t *testing.T) {
 }
 
 func TestSixelAdaptivePaletteMode(t *testing.T) {
-	if e := newSixelEncoderWith(func(string) string { return "" }); !e.adaptive || !e.tiled {
-		t.Error("tiled must be the default")
+	if e := newSixelEncoderWith(func(string) string { return "" }); !e.adaptive {
+		t.Error("adaptive must be the default")
 	}
 	if e := newSixelEncoderWith(func(string) string { return "fixed" }); e.adaptive {
 		t.Error("VTUI_SIXEL_PALETTE=fixed must select the colour cube")
 	}
-	if e := newSixelEncoderWith(func(string) string { return "adaptive" }); !e.adaptive || e.tiled {
-		t.Error("VTUI_SIXEL_PALETTE=adaptive must select one palette")
+	if e := newSixelEncoderWith(func(string) string { return "adaptive" }); !e.adaptive {
+		t.Error("VTUI_SIXEL_PALETTE=adaptive must select the median-cut palette")
 	}
-	if e := newSixelEncoderWith(func(string) string { return " TILED " }); !e.tiled {
-		t.Error("tiled must be case and space insensitive")
+	// The retired tiled mode falls back to adaptive, so old configs keep working.
+	if e := newSixelEncoderWith(func(string) string { return " TILED " }); !e.adaptive {
+		t.Error("a retired mode must select adaptive, case and space insensitively")
 	}
 }
 
@@ -133,110 +134,10 @@ func TestSixelPaletteModeOverride(t *testing.T) {
 	if e := newSixelEncoderWith(func(string) string { return "" }); e.adaptive {
 		t.Error("SetSixelPaletteMode(fixed) must apply when the env is unset")
 	}
-	SetSixelPaletteMode("tiled")
-	if e := newSixelEncoderWith(func(string) string { return "" }); !e.tiled {
-		t.Error("SetSixelPaletteMode(tiled) must restore the default")
+	SetSixelPaletteMode("adaptive")
+	if e := newSixelEncoderWith(func(string) string { return "" }); !e.adaptive {
+		t.Error("SetSixelPaletteMode(adaptive) must restore the default")
 	}
-}
-
-// TestSixelTiledPreservesSmallSaturatedRegion models the failure the tiled
-// mode fixes: a small vivid patch (lips) among dominant, gamut-spreading
-// gradients. A single whole-image median-cut palette absorbs the patch into
-// the neighbouring dominant colour; per-stripe palettes concentrate colours
-// where they are needed and keep the patch's hue.
-func TestSixelTiledPreservesSmallSaturatedRegion(t *testing.T) {
-	const w, h = 320, 1280
-	surf := NewImageSurface(w, h)
-	for y := 0; y < h; y++ {
-		u := float64(y) / h
-		var r, g, b float64
-		switch {
-		case u < 0.33: // sky
-			r, g, b = 40+40*u, 90, 130+90*u
-		case u < 0.66: // foliage
-			r, g, b = 30+60*u, 60+80*u, 40
-		default: // skin
-			r, g, b = 190+50*u, 140+60*u, 100+60*u
-		}
-		for x := 0; x < w; x++ {
-			surf.SetPixel(x, y, byte(r), byte(g), byte(b), 255)
-		}
-	}
-	// Vivid red band across the skin region, rows 1100..1105.
-	for y := 1100; y < 1106; y++ {
-		for x := 0; x < w; x++ {
-			surf.SetPixel(x, y, 200, 30, 40, 255)
-		}
-	}
-	surf.Opaque = true
-
-	single := newSixelEncoderWith(func(string) string { return "adaptive" })
-	tiled := newSixelEncoderWith(func(string) string { return "tiled" })
-
-	_, _, _, _, colsTiled := sixelDecode(t, tiled.encode(surf, 0, 0, w, h, w, h))
-
-	// The patch must render red, not blend into the surrounding skin: the
-	// interior rows of the red band, decoded with the palette in effect at
-	// draw time (per-stripe palettes reuse register numbers).
-	var dr, dg, db float64
-	for y := 1102; y < 1104; y++ {
-		for x := 0; x < w; x++ {
-			c := colsTiled[y*w+x]
-			dr += math.Abs(float64(c>>16&0xFF) - 200)
-			dg += math.Abs(float64(c>>8&0xFF) - 30)
-			db += math.Abs(float64(c&0xFF) - 40)
-		}
-	}
-	if (dr+dg+db)/float64(2*w) > 25 {
-		t.Errorf("tiled must keep the red patch's hue, mean channel error %.2f", (dr+dg+db)/float64(2*w))
-	}
-
-	// Tiled must redefine registers between stripes: a palette definition
-	// after the first run of band data proves per-stripe palettes, which a
-	// single-palette stream (all definitions up front) can never contain.
-	// The header's own 'q' is also a data char, so skip past the raster
-	// attributes before looking for band data.
-	out := tiled.encode(surf, 0, 0, w, h, w, h)
-	rest := out[sixelHeaderEnd(out):]
-	firstData := strings.IndexAny(rest, sixelDataChars)
-	if firstData < 0 {
-		t.Fatal("tiled stream must contain sixel data")
-	}
-	if !strings.Contains(rest[firstData:], ";2;") {
-		t.Error("tiled must redefine registers between stripes")
-	}
-	out = single.encode(surf, 0, 0, w, h, w, h)
-	rest = out[sixelHeaderEnd(out):]
-	firstData = strings.IndexAny(rest, sixelDataChars)
-	if firstData < 0 {
-		t.Fatal("single stream must contain sixel data")
-	}
-	if strings.Contains(rest[firstData:], ";2;") {
-		t.Error("a single palette must not redefine registers after data")
-	}
-}
-
-// sixelDataChars are the sixel graphics characters 0x3F..0x7E.
-const sixelDataChars = "?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-
-// sixelHeaderEnd returns the index just past the raster attributes
-// (\x1bP0;1;8q"1;1;W;H) of a DCS string, or -1 when malformed.
-func sixelHeaderEnd(s string) int {
-	i := strings.Index(s, "\x1bP0;1;8q\"1;1;")
-	if i < 0 {
-		return -1
-	}
-	i += len("\x1bP0;1;8q\"1;1;")
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		i++
-	}
-	if i < len(s) && s[i] == ';' {
-		i++
-	}
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		i++
-	}
-	return i
 }
 
 func TestSixelAdaptiveEncoderUsesImagePalette(t *testing.T) {

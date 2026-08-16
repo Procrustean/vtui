@@ -436,53 +436,10 @@ func TestSixelPanReusesFullRaster(t *testing.T) {
 			t.Errorf("the visible raster must stay the placement size, got %dx%d", w, h)
 		}
 	}
-}
 
-func TestSixelTiledPanReusesFullRaster(t *testing.T) {
-	// Tiled mode still caches the whole-image raster: a pan to another crop
-	// re-emits the visible sub-rectangle, crossing a stripe boundary and
-	// redefining its palette mid-stream, instead of re-quantising.
-	surf := NewImageSurface(60, 600)
-	for y := 0; y < 600; y++ {
-		for x := 0; x < 60; x++ {
-			surf.SetPixel(x, y, byte(x*4), byte(y/3), byte((x+y)/5), 255)
-		}
-	}
-	e := newSixelEncoderWith(func(string) string { return "tiled" })
-	e.cellSize = func(cw, ch int) (int, int) { return cw, ch }
-	pl1 := ImagePlacement{Surface: surf, SrcX: 0, SrcY: 0, SrcW: 30, SrcH: 120, Cols: 10, Rows: 5}
-	pl2 := ImagePlacement{Surface: surf, SrcX: 30, SrcY: 300, SrcW: 30, SrcH: 120, Cols: 10, Rows: 5}
-
-	out1 := sixelRender(e, []ImagePlacement{pl1}, 8, 16)
-	if len(e.fullCache) != 1 {
-		t.Fatalf("a zoomed tiled placement must build one whole-image raster, cache=%d", len(e.fullCache))
-	}
-	out2 := sixelRender(e, []ImagePlacement{pl2}, 8, 16)
-	if len(e.fullCache) != 1 {
-		t.Errorf("panning must reuse the whole-image raster, cache=%d", len(e.fullCache))
-	}
-	if out1 == out2 {
-		t.Error("different crops must emit different visible content")
-	}
-	for _, out := range []string{out1, out2} {
-		w, h, grid, _, _ := sixelDecode(t, out)
-		if w != 80 || h != 80 {
-			t.Fatalf("the visible raster must stay the placement size, got %dx%d", w, h)
-		}
-		painted := 0
-		for _, r := range grid {
-			if r >= 0 {
-				painted++
-			}
-		}
-		if painted == 0 {
-			t.Error("the tiled sub-rectangle must contain painted pixels")
-		}
-	}
-
-	// Exact ground truth: the visible sub-rectangle is rows 200..280, columns
-	// 80..160 of the cached whole-image raster (160x400). The first band of
-	// the sub-rect starts at row 200, which is not a sixel band boundary, so
+	// Exact ground truth: the visible sub-rectangle is rows 40..120, columns
+	// 40..120 of the cached whole-image raster (160x160). The first band of
+	// the sub-rect starts at row 40, which is not a sixel band boundary, so
 	// this also proves the emitted bands are aligned to the visible raster
 	// rather than the whole-image one.
 	var fr *sixelFullRaster
@@ -492,24 +449,14 @@ func TestSixelTiledPanReusesFullRaster(t *testing.T) {
 	if fr == nil {
 		t.Fatal("the whole-image raster must be cached")
 	}
-	if fr.dw != 160 || fr.dh != 400 {
-		t.Fatalf("whole-image raster = %dx%d, want 160x400", fr.dw, fr.dh)
+	if fr.dw != 160 || fr.dh != 160 {
+		t.Fatalf("whole-image raster = %dx%d, want 160x160", fr.dw, fr.dh)
 	}
 	w, h, grid, _, _ := sixelDecode(t, out2)
 	for r := 0; r < h; r++ {
-		yy := 200 + r
-		// The band [f0, f0+6) is painted with the palette of the stripe that
-		// contains f0, so the expected register follows the same rule.
-		f0 := 200 + (r/6)*6
-		si := 0
-		for si < len(fr.stripes) && fr.stripes[si].band1*6 <= f0 {
-			si++
-		}
-		if si >= len(fr.stripes) {
-			t.Fatalf("no stripe covers band row %d", f0)
-		}
+		yy := 40 + r
 		for x := 0; x < w; x++ {
-			exp := fr.stripes[si].remap[fr.idx[yy*fr.dw+80+x]]
+			exp := fr.stripes[0].remap[fr.idx[yy*fr.dw+40+x]]
 			if got := grid[r*w+x]; got != exp {
 				t.Fatalf("sub-rect pixel (%d,%d) = reg %d, want %d (raster row %d)", r, x, got, exp, yy)
 			}

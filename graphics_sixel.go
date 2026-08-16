@@ -52,12 +52,12 @@ const (
 var sixelFullRasterCap = 5 << 20
 
 // sixelPaletteMode is the palette mode used when VTUI_SIXEL_PALETTE is unset:
-// "tiled" (per-stripe median-cut, the default), "adaptive" (one median-cut
-// palette) or "fixed" (the colour cube).
-var sixelPaletteMode = "tiled"
+// "adaptive" (one median-cut palette, the default) or "fixed" (the colour
+// cube). Any other value, including the retired "tiled", selects adaptive.
+var sixelPaletteMode = "adaptive"
 
 // SetSixelPaletteMode sets the palette mode used when the environment does
-// not override it. Modes: "tiled" (default), "adaptive", "fixed".
+// not override it. Modes: "adaptive" (default), "fixed".
 func SetSixelPaletteMode(mode string) { sixelPaletteMode = mode }
 
 // sixelGrid returns the sixel raster size for a cell rectangle: with
@@ -192,11 +192,8 @@ type sixelEncoder struct {
 	cellSize func(cw, ch int) (int, int)
 
 	// adaptive uses a median-cut palette: far less banding on photos than the
-	// fixed cube. tiled splits the raster into horizontal stripes, each with
-	// its own median-cut palette, so small saturated regions keep their hue
-	// instead of being absorbed into a dominant neighbouring colour.
+	// fixed cube. Fixed is the deterministic 6x6x6 cube for UI content.
 	adaptive bool
-	tiled    bool
 
 	// fullCache holds whole-image rasters at each zoom, so a pan re-emits a
 	// sub-rectangle of the cached raster instead of re-quantising.
@@ -242,8 +239,8 @@ func newSixelEncoder() *sixelEncoder {
 }
 
 // newSixelEncoderWith is newSixelEncoder with the environment injected so the
-// palette mode is testable without a terminal: VTUI_SIXEL_PALETTE=tiled
-// (default), adaptive or fixed.
+// palette mode is testable without a terminal: VTUI_SIXEL_PALETTE=adaptive
+// (default) or fixed.
 func newSixelEncoderWith(env func(string) string) *sixelEncoder {
 	mode := strings.ToLower(strings.TrimSpace(env("VTUI_SIXEL_PALETTE")))
 	if mode == "" {
@@ -253,21 +250,7 @@ func newSixelEncoderWith(env func(string) string) *sixelEncoder {
 		cache:     make(map[uint64]sixelCacheEntry),
 		fullCache: make(map[uint64]sixelFullRaster),
 		adaptive:  mode != "fixed",
-		tiled:     mode == "tiled",
 	}
-}
-
-// sixelStripes returns the number of horizontal palette stripes for a raster
-// of dh rows: about one per 160 rows, at most 8, at least 1.
-func sixelStripes(dh int) int {
-	n := dh / 160
-	if n < 1 {
-		n = 1
-	}
-	if n > 8 {
-		n = 8
-	}
-	return n
 }
 
 // adaptiveSixelPalette builds a median-cut palette of up to 255 colours with
@@ -489,8 +472,7 @@ func sixelWriteInt(sb *strings.Builder, scratch *[16]byte, v int) {
 }
 
 // encode scales the crop to the destination size, quantises it and returns one
-// complete DCS string, using the fixed cube, one median-cut palette, or a
-// palette per horizontal stripe (tiled).
+// complete DCS string, using the fixed cube or one median-cut palette.
 func (s *sixelEncoder) encode(surf *ImageSurface, sx, sy, sw, sh, dw, dh int) string {
 	src := surf
 	if sx != 0 || sy != 0 || sw != surf.Width || sh != surf.Height {
@@ -512,67 +494,29 @@ func (s *sixelEncoder) encode(surf *ImageSurface, sx, sy, sw, sh, dw, dh int) st
 	sb.WriteByte(';')
 	sixelWriteInt(&sb, &scratch, dh)
 
-	if s.tiled {
-		s.sixelEmitTiled(&sb, scaled, dw, dh)
+	idx := s.reuseIdx(dw * dh)
+	var palI [][3]int32
+	var palDef []string
+	if s.adaptive {
+		var lut []uint8
+		palI, palDef, lut = adaptiveSixelPalette(scaled)
+		sixelQuantizePal(scaled, idx, lut, palI)
 	} else {
-		idx := s.reuseIdx(dw * dh)
-		var palI [][3]int32
-		var palDef []string
-		if s.adaptive {
-			var lut []uint8
-			palI, palDef, lut = adaptiveSixelPalette(scaled)
-			sixelQuantizePal(scaled, idx, lut, palI)
-		} else {
-			palI, palDef = sixelPalI[:], sixelPalDef[:]
-			sixelQuantize(scaled, idx)
-		}
-		remap, regs := sixelRegisters(idx)
-		if len(regs) == 0 {
-			return ""
-		}
-		for _, p := range regs {
-			sb.WriteByte('#')
-			sixelWriteInt(&sb, &scratch, remap[p])
-			sb.WriteString(palDef[p])
-		}
-		s.sixelEmitData(&sb, idx, remap, len(regs), dw, dh)
+		palI, palDef = sixelPalI[:], sixelPalDef[:]
+		sixelQuantize(scaled, idx)
 	}
+	remap, regs := sixelRegisters(idx)
+	if len(regs) == 0 {
+		return ""
+	}
+	for _, p := range regs {
+		sb.WriteByte('#')
+		sixelWriteInt(&sb, &scratch, remap[p])
+		sb.WriteString(palDef[p])
+	}
+	s.sixelEmitData(&sb, idx, remap, len(regs), dw, dh)
 	sb.WriteString("\x1b\\")
 	return sb.String()
-}
-
-// sixelEmitTiled quantises the raster one stripe at a time, each with its own
-// median-cut palette, and emits every stripe's register definitions before its
-// bands. Stripe palettes concentrate colours where they are needed, so a small
-// saturated region keeps its hue instead of blending into the dominant colour.
-func (s *sixelEncoder) sixelEmitTiled(sb *strings.Builder, scaled *ImageSurface, dw, dh int) {
-	n := sixelStripes(dh)
-	nbands := (dh + 5) / 6
-	bandH := (nbands + n - 1) / n
-	idx := s.reuseIdx(dw * dh)
-	var scratch [16]byte
-	for st := 0; st < n; st++ {
-		b0 := st * bandH
-		b1 := min(b0+bandH, nbands)
-		if b1 <= b0 {
-			continue
-		}
-		y0, y1 := b0*6, min(b1*6, dh)
-		// A zero-copy view of the stripe's rows, so palette and dithering
-		// cost only what the stripe needs and the error resets at the seam.
-		view := &ImageSurface{Pix: scaled.Pix[y0*scaled.Stride:], Stride: scaled.Stride,
-			Width: scaled.Width, Height: y1 - y0, Opaque: scaled.Opaque}
-		palI, palDef, lut := adaptiveSixelPalette(view)
-		sixelQuantizePal(view, idx[y0*dw:], lut, palI)
-		remap, regs := sixelRegisters(idx[y0*dw : y1*dw])
-		for _, p := range regs {
-			sb.WriteByte('#')
-			sixelWriteInt(sb, &scratch, remap[p])
-			sb.WriteString(palDef[p])
-		}
-		sixelEmitBands(sb, idx, remap, len(regs), dw, dh, b0, b1,
-			s.reuseEmitBits(dw*(len(regs)+1)), s.reuseEmitUsed(len(regs)+1))
-	}
 }
 
 // fullRaster returns the whole-image raster for the placement's zoom, encoding
@@ -607,8 +551,8 @@ func (s *sixelEncoder) fullRaster(surf *ImageSurface, sx, sy, sw, sh, dw, dh int
 }
 
 // encodeFull scales the whole surface to the zoom raster and quantises it
-// once, stripe by stripe in tiled mode. The index buffer is owned by the
-// cache entry, so it is not reused.
+// once with a single palette. The index buffer is owned by the cache entry,
+// so it is not reused.
 func (s *sixelEncoder) encodeFull(surf *ImageSurface, fullDw, fullDh int) *sixelFullRaster {
 	scaled := ScaleSurface(surf, fullDw, fullDh)
 	if scaled == nil {
@@ -622,55 +566,26 @@ func (s *sixelEncoder) encodeFull(surf *ImageSurface, fullDw, fullDh int) *sixel
 	return &sixelFullRaster{idx: idx, stripes: stripes, dw: fullDw, dh: fullDh}
 }
 
-// encodeStripes quantises scaled into idx, returning one stripe per palette
-// region: a single stripe spanning the raster in non-tiled mode, one per
-// horizontal tile in tiled mode. The palette, LUT and dithering are per
-// stripe, so the error resets at the seams.
+// encodeStripes quantises scaled into idx with one palette spanning the whole
+// raster. The name is kept because the raster the pan path re-emits from is
+// still a stripe list; it always has a single entry.
 func (s *sixelEncoder) encodeStripes(scaled *ImageSurface, idx []byte, dw, dh int) []sixelStripe {
 	nbands := (dh + 5) / 6
-	if !s.tiled {
-		var palI [][3]int32
-		var palDef []string
-		if s.adaptive {
-			var lut []uint8
-			palI, palDef, lut = adaptiveSixelPalette(scaled)
-			sixelQuantizePal(scaled, idx, lut, palI)
-		} else {
-			palI, palDef = sixelPalI[:], sixelPalDef[:]
-			sixelQuantize(scaled, idx)
-		}
-		remap, regs := sixelRegisters(idx)
-		if len(regs) == 0 {
-			return nil
-		}
-		return []sixelStripe{{regs: regs, remap: remap, palDef: palDef, band0: 0, band1: nbands}}
+	var palI [][3]int32
+	var palDef []string
+	if s.adaptive {
+		var lut []uint8
+		palI, palDef, lut = adaptiveSixelPalette(scaled)
+		sixelQuantizePal(scaled, idx, lut, palI)
+	} else {
+		palI, palDef = sixelPalI[:], sixelPalDef[:]
+		sixelQuantize(scaled, idx)
 	}
-
-	n := sixelStripes(dh)
-	bandH := (nbands + n - 1) / n
-	stripes := make([]sixelStripe, 0, n)
-	any := false
-	for st := 0; st < n; st++ {
-		b0 := st * bandH
-		b1 := min(b0+bandH, nbands)
-		if b1 <= b0 {
-			continue
-		}
-		y0, y1 := b0*6, min(b1*6, dh)
-		view := &ImageSurface{Pix: scaled.Pix[y0*scaled.Stride:], Stride: scaled.Stride,
-			Width: scaled.Width, Height: y1 - y0, Opaque: scaled.Opaque}
-		palI, palDef, lut := adaptiveSixelPalette(view)
-		sixelQuantizePal(view, idx[y0*dw:], lut, palI)
-		remap, regs := sixelRegisters(idx[y0*dw : y1*dw])
-		stripes = append(stripes, sixelStripe{regs: regs, remap: remap, palDef: palDef, band0: b0, band1: b1})
-		if len(regs) > 0 {
-			any = true
-		}
-	}
-	if !any {
+	remap, regs := sixelRegisters(idx)
+	if len(regs) == 0 {
 		return nil
 	}
-	return stripes
+	return []sixelStripe{{regs: regs, remap: remap, palDef: palDef, band0: 0, band1: nbands}}
 }
 
 // sixelQuantize maps the surface to the fixed-palette indices with
@@ -681,7 +596,9 @@ func sixelQuantize(surf *ImageSurface, idx []byte) {
 
 // sixelQuantizePal is sixelQuantize with the palette's LUT and colours
 // injected so adaptive palettes reuse the same dithering. Transparent pixels
-// become the sentinel and neither receive nor diffuse error.
+// become the sentinel and neither receive nor diffuse error. Rows are scanned
+// alternately left-to-right and right-to-left (serpentine), which cancels the
+// diagonal streaks a one-directional scan leaves in gradients at no extra cost.
 func sixelQuantizePal(surf *ImageSurface, idx []byte, lut []uint8, palI [][3]int32) {
 	w, h := surf.Width, surf.Height
 	pix, stride, opaque := surf.Pix, surf.Stride, surf.Opaque
@@ -691,44 +608,77 @@ func sixelQuantizePal(surf *ImageSurface, idx []byte, lut []uint8, palI [][3]int
 	for y := 0; y < h; y++ {
 		so := y * stride
 		do := y * w
-		for x := 0; x < w; x++ {
-			o := so + x*4
-			if !opaque {
-				a := pix[o+3]
-				if a == 0 {
-					idx[do+x] = sixelIndexTransparent
-					continue
+		if y&1 == 0 {
+			// Left to right: 7/16 to the right, 3/16 down, 5/16 down-right,
+			// 1/16 down-right-right. cur[x+1] is the error pending for column x.
+			for x := 0; x < w; x++ {
+				if er, eg, eb, skip := sixelQuantizePixel(pix, stride, idx, lut, palI, cur, so, do, x, opaque); !skip {
+					cur[x+2][0] += er * 7
+					cur[x+2][1] += eg * 7
+					cur[x+2][2] += eb * 7
+					next[x][0] += er * 3
+					next[x][1] += eg * 3
+					next[x][2] += eb * 3
+					next[x+1][0] += er * 5
+					next[x+1][1] += eg * 5
+					next[x+1][2] += eb * 5
+					next[x+2][0] += er
+					next[x+2][1] += eg
+					next[x+2][2] += eb
 				}
-				// Half-transparent pixels draw as their own colour: sixel is
-				// opaque or untouched only, and blending with unknown text
-				// below is not expressible.
 			}
-			r := clamp255(int32(pix[o]) + cur[x+1][0]/16)
-			g := clamp255(int32(pix[o+1]) + cur[x+1][1]/16)
-			b := clamp255(int32(pix[o+2]) + cur[x+1][2]/16)
-			pi := int(lut[lutIndex(uint8(r), uint8(g), uint8(b))])
-			idx[do+x] = byte(pi)
-			er := int32(r) - palI[pi][0]
-			eg := int32(g) - palI[pi][1]
-			eb := int32(b) - palI[pi][2]
-			cur[x+2][0] += er * 7
-			cur[x+2][1] += eg * 7
-			cur[x+2][2] += eb * 7
-			next[x][0] += er * 3
-			next[x][1] += eg * 3
-			next[x][2] += eb * 3
-			next[x+1][0] += er * 5
-			next[x+1][1] += eg * 5
-			next[x+1][2] += eb * 5
-			next[x+2][0] += er
-			next[x+2][1] += eg
-			next[x+2][2] += eb
+		} else {
+			// Right to left, mirrored weights; the left edge has no neighbours
+			// to diffuse into, so the same-row and down-left terms are skipped.
+			for x := w - 1; x >= 0; x-- {
+				if er, eg, eb, skip := sixelQuantizePixel(pix, stride, idx, lut, palI, cur, so, do, x, opaque); !skip {
+					if x > 0 {
+						cur[x][0] += er * 7
+						cur[x][1] += eg * 7
+						cur[x][2] += eb * 7
+					}
+					next[x][0] += er * 3
+					next[x][1] += eg * 3
+					next[x][2] += eb * 3
+					if x > 0 {
+						next[x-1][0] += er * 5
+						next[x-1][1] += eg * 5
+						next[x-1][2] += eb * 5
+					}
+					if x > 1 {
+						next[x-2][0] += er
+						next[x-2][1] += eg
+						next[x-2][2] += eb
+					}
+				}
+			}
 		}
 		cur, next = next, cur
 		for i := range next {
 			next[i] = [3]int32{}
 		}
 	}
+}
+
+// sixelQuantizePixel maps one pixel to the palette's LUT entry, returning the
+// quantisation error (zero when the pixel is transparent and must be skipped).
+func sixelQuantizePixel(pix []byte, stride int, idx []byte, lut []uint8, palI [][3]int32, cur [][3]int32, so, do, x int, opaque bool) (er, eg, eb int32, skip bool) {
+	o := so + x*4
+	if !opaque {
+		if pix[o+3] == 0 {
+			idx[do+x] = sixelIndexTransparent
+			return 0, 0, 0, true
+		}
+		// Half-transparent pixels draw as their own colour: sixel is opaque
+		// or untouched only, and blending with unknown text below is not
+		// expressible.
+	}
+	r := clamp255(int32(pix[o]) + cur[x+1][0]/16)
+	g := clamp255(int32(pix[o+1]) + cur[x+1][1]/16)
+	b := clamp255(int32(pix[o+2]) + cur[x+1][2]/16)
+	pi := int(lut[lutIndex(uint8(r), uint8(g), uint8(b))])
+	idx[do+x] = byte(pi)
+	return int32(r) - palI[pi][0], int32(g) - palI[pi][1], int32(b) - palI[pi][2], false
 }
 
 func clamp255(v int32) int32 {

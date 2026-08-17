@@ -275,7 +275,7 @@ func TestDirtyRowsUnderIsRowWide(t *testing.T) {
 	if !g.DirtyRowsUnder(buf, shadow, w, h) {
 		t.Error("a change anywhere in a covered row must be reported")
 	}
-	if g.DirtyUnder(buf, shadow, w, h) {
+	if g.DirtyUnder(buf, shadow, w, h, nil) {
 		t.Error("the cell precise check must still ignore it")
 	}
 

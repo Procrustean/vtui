@@ -236,9 +236,23 @@ func (r *AnsiRenderer) RenderGraphics(layer *GraphicsLayer, buf, shadow []CharIn
 	if layer == nil {
 		return
 	}
+	cw, ch := layer.CellSize()
 
 	proto := layer.Protocol()
 	if proto != r.gfxProto {
+		// Leaving a protocol must remove its images: kitty has delete-all,
+		// sixel has none, so the sixel encoder paints a transparent image
+		// over the old placements before the new protocol takes over.
+		switch r.gfxProto {
+		case GraphicsKitty:
+			if r.gfxKitty != nil {
+				r.gfxKitty.Reset(&r.frameOut)
+			}
+		case GraphicsSixel:
+			if r.gfxSixel != nil {
+				r.gfxSixel.EraseAll(&r.frameOut, cw, ch)
+			}
+		}
 		r.gfxKitty = nil
 		r.gfxSixel = nil
 		r.gfxProto = proto
@@ -246,7 +260,7 @@ func (r *AnsiRenderer) RenderGraphics(layer *GraphicsLayer, buf, shadow []CharIn
 	}
 
 	gen := layer.Generation()
-	if !force && gen == r.gfxGen && !layer.DirtyUnder(buf, shadow, w, h) {
+	if !force && gen == r.gfxGen && !layer.DirtyUnder(buf, shadow, w, h, layer.TextAbove()) {
 		return
 	}
 	r.gfxGen = gen
@@ -268,9 +282,11 @@ func (r *AnsiRenderer) RenderGraphics(layer *GraphicsLayer, buf, shadow []CharIn
 		if force {
 			r.gfxSixel.Reset(&r.frameOut)
 		}
-		cw, ch := layer.CellSize()
 		r.gfxList, _ = layer.Snapshot(r.gfxList)
 		r.gfxSixel.Render(&r.frameOut, r.gfxList, cw, ch)
+		// The DCS painted pixels over the text, so the UI slabs that sit on
+		// the picture are re-asserted as text now, after the images.
+		r.emitTextAbove(buf, w, layer.TextAbove())
 	}
 
 	// Both protocols move the text cursor (kitty places relative to it, sixel

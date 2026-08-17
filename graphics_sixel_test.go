@@ -456,7 +456,7 @@ func TestSixelPanReusesFullRaster(t *testing.T) {
 	for r := 0; r < h; r++ {
 		yy := 40 + r
 		for x := 0; x < w; x++ {
-			exp := fr.stripes[0].remap[fr.idx[yy*fr.dw+40+x]]
+			exp := fr.stripe.remap[fr.idx[yy*fr.dw+40+x]]
 			if got := grid[r*w+x]; got != exp {
 				t.Fatalf("sub-rect pixel (%d,%d) = reg %d, want %d (raster row %d)", r, x, got, exp, yy)
 			}

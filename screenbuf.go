@@ -923,6 +923,63 @@ func (r *AnsiRenderer) Render(buf, shadow []CharInfo, w, h int, force bool) {
 	}
 }
 
+// emitTextAbove re-emits the cells of rects as text after the graphics pass.
+// Sixel pixels cover whatever text was written before the DCS, and software
+// renderers can paint the transparent overflow rows of a raster opaquely, so
+// UI slabs that sit on the picture (overlays, toasts) are re-asserted last:
+// writing the text again makes the terminal replace the image cells, which
+// paints the slab on top regardless of how the renderer composites.
+func (r *AnsiRenderer) emitTextAbove(buf []CharInfo, w int, rects []Rect) {
+	if len(rects) == 0 {
+		return
+	}
+	var activePal *[256]uint32
+	if r.parent.ActivePalette != nil {
+		activePal = r.parent.ActivePalette
+	} else {
+		activePal = r.parent.ThemePalette
+	}
+	lastAttr := r.lastAttr
+	lastX, lastY := -1, -1
+	for _, rc := range rects {
+		for y := rc.Y1; y <= rc.Y2; y++ {
+			if y < 0 || y >= r.parent.height {
+				continue
+			}
+			for x := rc.X1; x <= rc.X2; x++ {
+				if x < 0 || x >= w {
+					continue
+				}
+				if x != lastX+1 || y != lastY {
+					r.writeCursorPos(y+1, x+1)
+				}
+				idx := y*w + x
+				attr := buf[idx].Attributes
+				if attr != lastAttr {
+					writeAttributesToBuffer(&r.frameOut, attr, lastAttr, activePal, r.parent.ColorProfile, r.parent.quantCache)
+					lastAttr = attr
+				}
+				char := buf[idx].Char
+				if char == WideCharFiller {
+					lastX, lastY = x, y
+					continue
+				}
+				if char == 0 {
+					r.frameOut.WriteByte(' ')
+				} else if char < 0x80 {
+					r.frameOut.WriteByte(byte(char))
+				} else if IsCompChar(char) {
+					r.frameOut.WriteString(CellString(char))
+				} else {
+					r.frameOut.WriteRune(rune(char))
+				}
+				lastX, lastY = x, y
+			}
+		}
+	}
+	r.lastAttr = lastAttr
+}
+
 func (r *AnsiRenderer) SetCursor(x, y int, vis bool, shape CursorShape) {
 	r.cursorX = x
 	r.cursorY = y

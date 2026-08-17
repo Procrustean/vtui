@@ -381,6 +381,15 @@ type GraphicsLayer struct {
 	frameMode bool
 	seen      map[string]bool
 	byKey     map[string]uint32
+
+	// textAbove lists the cell rectangles whose text must be re-emitted
+	// after this frame's images, so the terminal paints them over the
+	// picture. Sixel has no z-index: pixels cover whatever text was written
+	// before the DCS, and renderers vary in how they composite transparent
+	// rasters, so UI slabs (overlays, toasts, menus) are re-asserted as text
+	// after the images — writing text replaces the image cells, which paints
+	// the slab on top in every terminal.
+	textAbove []Rect
 }
 
 // Protocol returns the active protocol, detecting it on first use.
@@ -556,6 +565,25 @@ func (g *GraphicsLayer) Snapshot(dst []ImagePlacement) ([]ImagePlacement, uint64
 	return dst, g.gen
 }
 
+// SetTextAbove replaces the list of cell rectangles whose text is re-emitted
+// after this frame's images. The rectangles are cell-exact: whatever the
+// terminal rasterised over them is replaced by the text and its attributes,
+// so the slab is visible in every renderer, including software paths that
+// paint transparent raster rows opaquely.
+func (g *GraphicsLayer) SetTextAbove(rects []Rect) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.textAbove = append(g.textAbove[:0], rects...)
+}
+
+// TextAbove returns the cell rectangles whose text is re-emitted after the
+// images of the current frame.
+func (g *GraphicsLayer) TextAbove() []Rect {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]Rect(nil), g.textAbove...)
+}
+
 // BeginFrame starts an immediate mode painting pass: every keyed placement is
 // marked stale, and only the ones re-declared through DrawImage survive
 // EndFrame. This is what ties an image to the frame that paints it, so a
@@ -564,6 +592,7 @@ func (g *GraphicsLayer) BeginFrame() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.frameMode = true
+	g.textAbove = g.textAbove[:0]
 	if g.seen == nil {
 		g.seen = make(map[string]bool)
 	}
@@ -638,8 +667,12 @@ func (g *GraphicsLayer) EndFrame() {
 
 // DirtyUnder reports whether the text under any placement was repainted in
 // this frame. Terminal protocols draw images above the cell grid, so the
-// image has to be sent again whenever its background changed.
-func (g *GraphicsLayer) DirtyUnder(buf, shadow []CharInfo, width, height int) bool {
+// image has to be sent again whenever its background changed. Cells inside
+// textAbove are re-asserted as text after the images anyway, so a repaint
+// there must not force the raster out again: an animated toast (or a cursor
+// blinking over the picture) would otherwise re-emit the whole image on
+// every tick.
+func (g *GraphicsLayer) DirtyUnder(buf, shadow []CharInfo, width, height int, textAbove []Rect) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(g.placements) == 0 || width <= 0 || height <= 0 {
@@ -659,10 +692,20 @@ func (g *GraphicsLayer) DirtyUnder(buf, shadow []CharInfo, width, height int) bo
 					continue
 				}
 				idx := row*width + col
-				if buf[idx] != shadow[idx] {
+				if buf[idx] != shadow[idx] && !rectCovered(textAbove, col, row) {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+// rectCovered reports whether the cell lies inside any of the rects.
+func rectCovered(rects []Rect, x, y int) bool {
+	for i := range rects {
+		if x >= rects[i].X1 && x <= rects[i].X2 && y >= rects[i].Y1 && y <= rects[i].Y2 {
+			return true
 		}
 	}
 	return false

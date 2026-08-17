@@ -2,6 +2,7 @@ package vtui
 
 import (
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -112,30 +113,29 @@ func TestSixelAdaptivePaletteQuality(t *testing.T) {
 }
 
 func TestSixelAdaptivePaletteMode(t *testing.T) {
-	if e := newSixelEncoderWith(func(string) string { return "" }); !e.adaptive {
+	if e := newSixelEncoderWith(func(string) string { return "" }); !e.adaptive() {
 		t.Error("adaptive must be the default")
 	}
-	if e := newSixelEncoderWith(func(string) string { return "fixed" }); e.adaptive {
+	if e := newSixelEncoderWith(func(string) string { return "fixed" }); e.adaptive() {
 		t.Error("VTUI_SIXEL_PALETTE=fixed must select the colour cube")
 	}
-	if e := newSixelEncoderWith(func(string) string { return "adaptive" }); !e.adaptive {
+	if e := newSixelEncoderWith(func(string) string { return "adaptive" }); !e.adaptive() {
 		t.Error("VTUI_SIXEL_PALETTE=adaptive must select the median-cut palette")
 	}
 	// The retired tiled mode falls back to adaptive, so old configs keep working.
-	if e := newSixelEncoderWith(func(string) string { return " TILED " }); !e.adaptive {
+	if e := newSixelEncoderWith(func(string) string { return " TILED " }); !e.adaptive() {
 		t.Error("a retired mode must select adaptive, case and space insensitively")
 	}
 }
 
 func TestSixelPaletteModeOverride(t *testing.T) {
-	old := sixelPaletteMode
-	defer func() { sixelPaletteMode = old }()
+	defer SetSixelPaletteMode("adaptive")
 	SetSixelPaletteMode("fixed")
-	if e := newSixelEncoderWith(func(string) string { return "" }); e.adaptive {
+	if e := newSixelEncoderWith(func(string) string { return "" }); e.adaptive() {
 		t.Error("SetSixelPaletteMode(fixed) must apply when the env is unset")
 	}
 	SetSixelPaletteMode("adaptive")
-	if e := newSixelEncoderWith(func(string) string { return "" }); !e.adaptive {
+	if e := newSixelEncoderWith(func(string) string { return "" }); !e.adaptive() {
 		t.Error("SetSixelPaletteMode(adaptive) must restore the default")
 	}
 }
@@ -157,8 +157,8 @@ func TestSixelAdaptiveEncoderUsesImagePalette(t *testing.T) {
 		t.Errorf("fixed palette must not quantise 128 grey to itself: %q", fixedOut)
 	}
 
+	SetSixelPaletteMode("adaptive")
 	adapt := newSixelEncoder()
-	adapt.adaptive = true
 	adaptOut := adapt.encode(surf, 0, 0, 4, 4, 4, 4)
 	if !strings.Contains(adaptOut, ";2;50;50;50") {
 		t.Errorf("adaptive palette must include the image's exact 128 grey: %q", adaptOut)
@@ -168,5 +168,66 @@ func TestSixelAdaptiveEncoderUsesImagePalette(t *testing.T) {
 	}
 	if !strings.HasSuffix(adaptOut, "\x1b\\") {
 		t.Error("adaptive sixel must end with ST")
+	}
+}
+
+// TestSixelSnapMatchesPercentGrid pins option A: the palette must be snapped
+// to the 0..100 percent grid the terminal renders, with a rounded (not
+// truncated) definition, so the dithering target and the displayed colour
+// agree and no component systematically loses its fractional part.
+func TestSixelSnapMatchesPercentGrid(t *testing.T) {
+	for c := 0; c <= 255; c++ {
+		disp, pct := sixelSnap(byte(c))
+		if want := (int(c)*100 + 127) / 255; pct != want {
+			t.Fatalf("c=%d: emitted pct %d, want rounded %d", c, pct, want)
+		}
+		if want := byte((pct*255 + 50) / 100); disp != want {
+			t.Fatalf("c=%d: snapped %d, want grid value %d", c, disp, want)
+		}
+		if d := int(disp) - c; d < -2 || d > 2 {
+			t.Fatalf("c=%d: snapped to %d, residual %d out of range", c, disp, d)
+		}
+	}
+}
+
+func TestSixelFixedPaletteDefsMatchSnappedColours(t *testing.T) {
+	for p := 0; p < sixelMaxColors; p++ {
+		c := sixelPalette[p]
+		_, pr := sixelSnap(c[0])
+		_, pg := sixelSnap(c[1])
+		_, pb := sixelSnap(c[2])
+		want := ";2;" + strconv.Itoa(pr) + ";" + strconv.Itoa(pg) + ";" + strconv.Itoa(pb)
+		if sixelPalDef[p] != want {
+			t.Fatalf("entry %d: def %q does not match snapped colour %v", p, sixelPalDef[p], c)
+		}
+	}
+}
+
+func TestSixelSampleBoxAveragesInSRGB(t *testing.T) {
+	old := sixelPaletteBudget
+	sixelPaletteBudget = 4
+	defer func() { sixelPaletteBudget = old }()
+
+	surf := NewImageSurface(4, 4)
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			if x%2 == 0 {
+				surf.SetPixel(x, y, 64, 64, 64, 255)
+			} else {
+				surf.SetPixel(x, y, 128, 128, 128, 255)
+			}
+		}
+	}
+	surf.Opaque = true
+
+	out := sixelSample(surf)
+	// Each 2x2 sample block mixes two 64s and two 128s; the sRGB average is
+	// 96. The median cut runs on uniform sRGB buckets, so the sample must
+	// stay in sRGB too.
+	const want = byte((64 + 128) / 2)
+	for i := 0; i < 4; i++ {
+		if got := out.Pix[i*4]; got != want {
+			t.Fatalf("sample block %d = %d, want %d", i, got, want)
+		}
 	}
 }

@@ -368,6 +368,49 @@ func TestKittyAlphaUploadsRGBA(t *testing.T) {
 	}
 }
 
+func TestRendererSwitchProtocolErasesOldImages(t *testing.T) {
+	scr := NewSilentScreenBuf()
+	out := &bytes.Buffer{}
+	scr.Writer = out
+	scr.AllocBuf(20, 10)
+	scr.Renderer = &AnsiRenderer{parent: scr}
+	layer := scr.Graphics()
+	layer.SetCellSize(8, 16)
+	surf := NewImageSurface(4, 4)
+	fillOpaque(surf, 10, 20, 30)
+
+	// Sixel frame first.
+	layer.SetProtocol(GraphicsSixel)
+	layer.Add(ImagePlacement{Surface: surf, Col: 1, Row: 1, Cols: 4, Rows: 2})
+	scr.Flush()
+	if !strings.Contains(out.String(), "\x1bP0;1;8q") {
+		t.Fatalf("sixel frame must emit a DCS: %q", out.String())
+	}
+
+	// Switching to kitty must erase the sixel pixels before placing.
+	out.Reset()
+	layer.SetProtocol(GraphicsKitty)
+	layer.Add(ImagePlacement{Surface: surf, Col: 1, Row: 1, Cols: 4, Rows: 2})
+	scr.Flush()
+	body := out.String()
+	if !strings.Contains(body, "\x1bP0;1;8q") {
+		t.Errorf("switching sixel->kitty must erase the sixel pixels: %q", body)
+	}
+	if !strings.Contains(body, "\x1b_Ga=t,") {
+		t.Errorf("the kitty image must be uploaded after the switch: %q", body)
+	}
+
+	// And kitty -> sixel must drop the kitty images with delete-all.
+	out.Reset()
+	layer.SetProtocol(GraphicsSixel)
+	layer.Add(ImagePlacement{Surface: surf, Col: 1, Row: 1, Cols: 4, Rows: 2})
+	scr.Flush()
+	body = out.String()
+	if !strings.Contains(body, "\x1b_Ga=d,d=A,") {
+		t.Errorf("switching kitty->sixel must delete the kitty images: %q", body)
+	}
+}
+
 func TestKittyOpaqueRGBChunksRoundTrip(t *testing.T) {
 	const w, h = 64, 48
 	surf := NewImageSurface(w, h)
@@ -412,5 +455,33 @@ func TestKittyOpaqueRGBChunksRoundTrip(t *testing.T) {
 				t.Fatalf("pixel (%d,%d) mangled: got %v", x, y, payload[o:o+3])
 			}
 		}
+	}
+}
+
+func TestSixelTextAboveReassertsTextAfterImage(t *testing.T) {
+	scr := NewSilentScreenBuf()
+	out := &bytes.Buffer{}
+	scr.Writer = out
+	scr.AllocBuf(20, 10)
+	scr.Renderer = &AnsiRenderer{parent: scr}
+	layer := scr.Graphics()
+	layer.SetCellSize(8, 16)
+	surf := NewImageSurface(4, 4)
+	fillOpaque(surf, 10, 20, 30)
+	layer.SetProtocol(GraphicsSixel)
+	layer.Add(ImagePlacement{Surface: surf, Col: 1, Row: 1, Cols: 4, Rows: 2})
+
+	// Text sitting on the image cells, declared for the post-image pass.
+	scr.Write(1, 1, StringToCharInfo("HELLO", 0))
+	layer.SetTextAbove([]Rect{{X1: 1, Y1: 1, X2: 5, Y2: 1}})
+
+	scr.Flush()
+	raw := out.String()
+	lastDCS := strings.LastIndex(raw, "\x1bP0;1;8q")
+	if lastDCS < 0 {
+		t.Fatalf("sixel frame must emit a DCS: %q", raw)
+	}
+	if i := strings.LastIndex(raw, "HELLO"); i < lastDCS {
+		t.Errorf("text-above cells must be re-emitted after the image (DCS at %d, text at %d): %q", lastDCS, i, raw)
 	}
 }

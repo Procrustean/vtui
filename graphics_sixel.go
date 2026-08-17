@@ -2,67 +2,62 @@ package vtui
 
 import (
 	"image"
-	"image/color"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-
-	"github.com/soniakeys/quant/median"
+	"sync/atomic"
 )
 
 // Sixel output backend: the lowest common denominator of terminal graphics,
 // which is what makes images work on Windows Terminal, conhost and the ConPTY
-// bridge. Only the modern ConPTY build (Windows Terminal 1.22+) forwards image
-// escapes, so detection queries DA1 rather than assuming it.
-//
-// Sixel has no server-side image store, so the encoder caches the *encoded*
-// bytes keyed on surface content, crop and destination size: a still picture
-// or a pan inside a cached crop costs a cursor move and a byte copy, like the
-// kitty backend's upload cache.
+// bridge. There is no server-side image store, so the encoder caches encoded
+// bytes keyed on surface, crop and destination size.
 
 const (
-	// sixelCacheLimit bounds the encoded images kept in memory: a viewer
-	// shows one picture at a time, a gallery a screenful.
+	// sixelCacheLimit bounds cached encoded images; a viewer shows one picture.
 	sixelCacheLimit = 48
 
-	// sixelFullCacheLimit bounds whole-image rasters; each carries an index
-	// buffer of up to sixelFullRasterCap bytes, so a few suffice.
+	// sixelFullCacheLimit bounds whole-image rasters; each is up to sixelFullRasterCap.
 	sixelFullCacheLimit = 4
 
-	// sixelMaxColors is the colour register count; one value is the
-	// transparent sentinel, so the palette has 255 entries.
+	// sixelMaxColors is the colour register count; one is the transparent sentinel.
 	sixelMaxColors = 255
 
 	// sixelCellFallbackW/H is the assumed cell geometry when the terminal
-	// cannot report one, matching the viewer's fallback so placement and
-	// rendering agree on the aspect ratio.
+	// cannot report one.
 	sixelCellFallbackW = 8
 	sixelCellFallbackH = 16
 
-	// sixelIndexTransparent marks a zero-alpha pixel: left unencoded so P2=1
-	// keeps whatever the text layer drew there.
+	// sixelIndexTransparent marks a zero-alpha pixel, left unencoded for P2=1.
 	sixelIndexTransparent = 0xFF
 )
 
 // sixelFullRasterCap bounds the whole-image raster kept for pan re-emits;
-// beyond it the per-crop path re-quantises every frame as before. A var so
-// tests can force the fallback without huge allocations.
+// beyond it the per-crop path re-quantises every frame.
 var sixelFullRasterCap = 5 << 20
 
-// sixelPaletteMode is the palette mode used when VTUI_SIXEL_PALETTE is unset:
-// "adaptive" (one median-cut palette, the default) or "fixed" (the colour
-// cube). Any other value, including the retired "tiled", selects adaptive.
-var sixelPaletteMode = "adaptive"
+// sixelPaletteFixed reports whether the fixed colour cube is selected. Atomic:
+// set on the UI thread, read on the render thread.
+var sixelPaletteFixed atomic.Bool
 
-// SetSixelPaletteMode sets the palette mode used when the environment does
-// not override it. Modes: "adaptive" (default), "fixed".
-func SetSixelPaletteMode(mode string) { sixelPaletteMode = mode }
+// sixelPaletteGen is bumped whenever the palette mode changes, so encoders
+// drop caches built for the previous mode.
+var sixelPaletteGen atomic.Uint64
 
-// sixelGrid returns the sixel raster size for a cell rectangle: with
-// Pan;Pad = 1;1, a cols x rows box rasterises to cols*cw columns and rows*ch
-// rows. The last band may be partial; the emit loop leaves rows beyond dh unset.
+// SetSixelPaletteMode sets the live palette mode: "adaptive" (default) or
+// "fixed"; anything else, including the retired "tiled", selects adaptive.
+func SetSixelPaletteMode(mode string) {
+	fixed := strings.ToLower(strings.TrimSpace(mode)) == "fixed"
+	if sixelPaletteFixed.Swap(fixed) != fixed {
+		sixelPaletteGen.Add(1)
+	}
+}
+
+// sixelGrid returns the sixel raster size for a cell rectangle: cols*cw by
+// rows*ch, with 1x1 default padding.
 func sixelGrid(cols, rows, cw, ch int) (dw, dh int) {
 	if cw <= 0 || ch <= 0 {
 		cw, ch = sixelCellFallbackW, sixelCellFallbackH
@@ -78,11 +73,9 @@ func sixelGrid(cols, rows, cw, ch int) (dw, dh int) {
 	return dw, dh
 }
 
-// sixelCellSize resolves the cell geometry to rasterise to. conhost draws
-// sixel into a fixed 10x20 virtual cell whatever the font is, so WSL sessions
-// (WT_SESSION) and native Windows builds use that too. Terminals that
-// rasterise sixel themselves — WezTerm in particular — keep their font cell
-// even on Windows; elsewhere the reported cell wins, falling back to 8x16.
+// sixelCellSize resolves the cell geometry. conhost rasterises sixel into a
+// fixed 10x20 cell whatever the font is, so WSL and native Windows use that;
+// WezTerm and other self-rasterising terminals keep their font cell.
 func sixelCellSize(cw, ch int) (int, int) {
 	return sixelCellSizeWith(os.Getenv, runtime.GOOS, cw, ch)
 }
@@ -97,64 +90,153 @@ func sixelCellSizeWith(env func(string) string, goos string, cw, ch int) (int, i
 	return cw, ch
 }
 
-// sixelPalette is the fixed 255-colour palette every image is quantised to:
-// the 6x6x6 cube plus 39 greys. Fixed keeps encoding deterministic and
-// allocation-free; the dither below hides the banding it would otherwise show.
+// sixelPalette is the fixed palette: the 6x6x6 cube plus 39 greys.
 var sixelPalette [sixelMaxColors][3]byte
 
 // sixelPalI is the palette as int32, used by the dithering error paths.
 var sixelPalI [sixelMaxColors][3]int32
 
-// sixelLUT maps 15-bit RGB (5 bits per channel) to the nearest palette entry,
-// making per-pixel quantisation a single lookup.
+// sixelLUT maps 15-bit RGB (5 bits per channel) to the nearest palette entry.
 var sixelLUT [1 << 15]uint8
 
-// sixelPalDef caches the ";2;R;G;B" colour triple per entry so the register
-// header emits one string instead of formatting three percentages each.
+// sixelPalDef caches the ";2;R;G;B" triple per fixed-palette entry.
 var sixelPalDef [sixelMaxColors]string
+
+// sixelPaletteBudget bounds the pixels the median-cut palette is built from;
+// larger rasters are box-averaged first.
+var sixelPaletteBudget = 1 << 18
+
+// sRGB↔linear-light transfer tables. The palette and the LUT search both run
+// in linear light, where saturated colours are not squashed as raw sRGB does.
+var srgbToLin8, linToSrgb8, srgbToLin14 = buildSrgbTables()
+
+func buildSrgbTables() (lin8, linToSrgb8 [256]byte, lin14 [256]int32) {
+	for i := 0; i < 256; i++ {
+		c := float64(i) / 255
+		var l float64
+		if c <= 0.04045 {
+			l = c / 12.92
+		} else {
+			l = math.Pow((c+0.055)/1.055, 2.4)
+		}
+		lin8[i] = byte(int32(l*255 + 0.5))
+		lin14[i] = int32(l*16384 + 0.5)
+	}
+	for i := 0; i < 256; i++ {
+		c := float64(i) / 255
+		var s float64
+		if c <= 0.0031308 {
+			s = c * 12.92
+		} else {
+			s = 1.055*math.Pow(c, 1.0/2.4) - 0.055
+		}
+		linToSrgb8[i] = byte(int32(s*255 + 0.5))
+	}
+	return lin8, linToSrgb8, lin14
+}
+
+// sixelSnap maps a component to the value the terminal paints after the sixel
+// 0..100 percent round trip, and the percentage to emit. The palette must be
+// snapped to this grid first, or the dithering converges to a colour the
+// terminal cannot show.
+func sixelSnap(c byte) (disp byte, pct int) {
+	pct = (int(c)*100 + 127) / 255
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	disp = byte((pct*255 + 50) / 100)
+	return disp, pct
+}
 
 func init() {
 	i := 0
 	for r := 0; r < 6; r++ {
 		for g := 0; g < 6; g++ {
 			for b := 0; b < 6; b++ {
-				c := [3]byte{byte(r * 51), byte(g * 51), byte(b * 51)}
-				sixelPalette[i] = c
-				sixelPalI[i] = [3]int32{int32(c[0]), int32(c[1]), int32(c[2])}
+				sixelPalette[i] = [3]byte{byte(r * 51), byte(g * 51), byte(b * 51)}
 				i++
 			}
 		}
 	}
 	for g := 0; g < 39; g++ {
 		v := byte(g * 255 / 38)
-		c := [3]byte{v, v, v}
-		sixelPalette[i] = c
-		sixelPalI[i] = [3]int32{int32(c[0]), int32(c[1]), int32(c[2])}
+		sixelPalette[i] = [3]byte{v, v, v}
 		i++
 	}
 
-	copy(sixelLUT[:], buildSixelLUT(sixelPalI[:]))
-
+	// Snap entries to the percent grid so the stored colour, dither target and
+	// emitted definition agree.
 	for p := 0; p < sixelMaxColors; p++ {
 		c := sixelPalette[p]
-		sixelPalDef[p] = ";2;" + strconv.Itoa(int(c[0])*100/255) +
-			";" + strconv.Itoa(int(c[1])*100/255) +
-			";" + strconv.Itoa(int(c[2])*100/255)
+		dr, pr := sixelSnap(c[0])
+		dg, pg := sixelSnap(c[1])
+		db, pb := sixelSnap(c[2])
+		sixelPalette[p] = [3]byte{dr, dg, db}
+		sixelPalI[p] = [3]int32{int32(dr), int32(dg), int32(db)}
+		sixelPalDef[p] = ";2;" + strconv.Itoa(pr) +
+			";" + strconv.Itoa(pg) +
+			";" + strconv.Itoa(pb)
 	}
+
+	copy(sixelLUT[:], buildSixelLUT(sixelPalI[:]))
 }
 
-// buildSixelLUT maps 15-bit RGB (5 bits per channel) to the nearest palette entry.
+// buildSixelLUT maps 15-bit RGB (5 bits per channel) to the nearest palette
+// entry in linear light, so saturated colours keep their hue. The 32K keys are
+// independent, so they split across the worker pool.
 func buildSixelLUT(palI [][3]int32) []uint8 {
+	plin := make([][3]int32, len(palI))
+	for j := range palI {
+		plin[j] = [3]int32{
+			srgbToLin14[palI[j][0]],
+			srgbToLin14[palI[j][1]],
+			srgbToLin14[palI[j][2]],
+		}
+	}
+	// A channel has only 32 distinct LUT keys (5 bits), so its linear-light
+	// value is looked up once instead of per key.
+	var lvl [32]int32
+	for i := range lvl {
+		lvl[i] = srgbToLin14[i<<3|4]
+	}
 	lut := make([]uint8, 1<<15)
-	for k := range lut {
-		r := int32(k>>10&31)<<3 | 4
-		g := int32(k>>5&31)<<3 | 4
-		b := int32(k&31)<<3 | 4
-		best, bestd := 0, int32(1<<31-1)
-		for j := 0; j < len(palI); j++ {
-			dr := r - palI[j][0]
-			dg := g - palI[j][1]
-			db := b - palI[j][2]
+	n := scaleWorkers
+	if n < 2 {
+		buildSixelLUTRange(lut, plin, lvl, 0, 1<<15)
+		return lut
+	}
+	var wg sync.WaitGroup
+	chunk := ((1 << 15) + n - 1) / n
+	for w := 0; w < n; w++ {
+		k0 := w * chunk
+		k1 := min(k0+chunk, 1<<15)
+		if k0 >= k1 {
+			continue
+		}
+		wg.Add(1)
+		go func(k0, k1 int) {
+			defer wg.Done()
+			buildSixelLUTRange(lut, plin, lvl, k0, k1)
+		}(k0, k1)
+	}
+	wg.Wait()
+	return lut
+}
+
+// buildSixelLUTRange fills lut[k0:k1] with the nearest palette entry per key.
+func buildSixelLUTRange(lut []uint8, plin [][3]int32, lvl [32]int32, k0, k1 int) {
+	for k := k0; k < k1; k++ {
+		r := lvl[k>>10&31]
+		g := lvl[k>>5&31]
+		b := lvl[k&31]
+		best, bestd := 0, int64(1<<62)
+		for j := range plin {
+			dr := int64(r) - int64(plin[j][0])
+			dg := int64(g) - int64(plin[j][1])
+			db := int64(b) - int64(plin[j][2])
 			if d := dr*dr + dg*dg + db*db; d < bestd {
 				best, bestd = j, d
 				if d == 0 {
@@ -164,14 +246,10 @@ func buildSixelLUT(palI [][3]int32) []uint8 {
 		}
 		lut[k] = uint8(best)
 	}
-	return lut
 }
 
-// sixelCellRect is one placed image expressed in cells, remembered from the
-// previous frame so a placement that shrank, moved or disappeared can be
-// erased. Sixel has no delete command, and terminals composite the pixels
-// above the text grid, so the only way to remove them is to paint a
-// transparent image over the region.
+// sixelCellRect is one placement in cells, remembered from the previous frame
+// so a region that shrank or moved can be erased.
 type sixelCellRect struct {
 	Col, Row, Cols, Rows int
 }
@@ -191,26 +269,25 @@ type sixelEncoder struct {
 	// Tests pin it so output does not depend on the host terminal.
 	cellSize func(cw, ch int) (int, int)
 
-	// adaptive uses a median-cut palette: far less banding on photos than the
-	// fixed cube. Fixed is the deterministic 6x6x6 cube for UI content.
-	adaptive bool
+	// envMode forces VTUI_SIXEL_PALETTE at construction ("" follows the live global).
+	envMode string
 
-	// fullCache holds whole-image rasters at each zoom, so a pan re-emits a
-	// sub-rectangle of the cached raster instead of re-quantising.
+	// modeGen drops both caches when the palette mode changes.
+	modeGen uint64
+
+	// fullCache holds whole-image rasters at each zoom, so a pan re-emits a sub-rectangle.
 	fullCache map[uint64]sixelFullRaster
 	fullOrder []uint64
 
-	// prevCells holds the cell rectangles of the previous frame so regions
-	// the new placements no longer cover can be erased. render-thread only.
+	// prevCells holds the previous frame's placements for erase. render-thread only.
 	prevCells []sixelCellRect
 
-	// Scratch reused across encodes; render-thread only, so never locked.
+	// Scratch reused across encodes; render-thread only.
 	idx      []byte
 	emitBits []byte
 	emitUsed []bool
 }
 
-// reuseIdx returns an idx-sized buffer, reusing the encoder's when it fits.
 func (s *sixelEncoder) reuseIdx(n int) []byte {
 	if cap(s.idx) < n {
 		s.idx = make([]byte, n)
@@ -218,7 +295,6 @@ func (s *sixelEncoder) reuseIdx(n int) []byte {
 	return s.idx[:n]
 }
 
-// reuseEmitBits returns an n-byte bit-plane buffer, reusing the encoder's.
 func (s *sixelEncoder) reuseEmitBits(n int) []byte {
 	if cap(s.emitBits) < n {
 		s.emitBits = make([]byte, n)
@@ -226,7 +302,6 @@ func (s *sixelEncoder) reuseEmitBits(n int) []byte {
 	return s.emitBits[:n]
 }
 
-// reuseEmitUsed returns an n-bool per-register mark, reusing the encoder's.
 func (s *sixelEncoder) reuseEmitUsed(n int) []bool {
 	if cap(s.emitUsed) < n {
 		s.emitUsed = make([]bool, n)
@@ -238,66 +313,105 @@ func newSixelEncoder() *sixelEncoder {
 	return newSixelEncoderWith(os.Getenv)
 }
 
-// newSixelEncoderWith is newSixelEncoder with the environment injected so the
-// palette mode is testable without a terminal: VTUI_SIXEL_PALETTE=adaptive
-// (default) or fixed.
+// newSixelEncoderWith is newSixelEncoder with the environment injected for tests.
 func newSixelEncoderWith(env func(string) string) *sixelEncoder {
 	mode := strings.ToLower(strings.TrimSpace(env("VTUI_SIXEL_PALETTE")))
-	if mode == "" {
-		mode = strings.ToLower(strings.TrimSpace(sixelPaletteMode))
+	if mode != "" && mode != "fixed" {
+		mode = "adaptive" // the retired "tiled" and unknowns behave as adaptive
 	}
 	return &sixelEncoder{
 		cache:     make(map[uint64]sixelCacheEntry),
 		fullCache: make(map[uint64]sixelFullRaster),
-		adaptive:  mode != "fixed",
+		envMode:   mode,
+		modeGen:   sixelPaletteGen.Load(),
 	}
 }
 
-// adaptiveSixelPalette builds a median-cut palette of up to 255 colours with
-// its LUT and ";2;R;G;B" definitions. Large rasters are subsampled first:
-// palette quality barely depends on pixel count, but median-cut cost does.
-func adaptiveSixelPalette(scaled *ImageSurface) ([][3]int32, []string, []uint8) {
-	// Surface RGBA is straight (non-premultiplied), i.e. exactly NRGBA, so it
-	// wraps as image.NRGBA without copying.
-	src := image.Image(&image.NRGBA{Pix: scaled.Pix, Stride: scaled.Stride, Rect: image.Rect(0, 0, scaled.Width, scaled.Height)})
-	const budget = 1 << 18
-	if scaled.Width*scaled.Height > budget {
-		step := 2
-		for (scaled.Width/step)*(scaled.Height/step) > budget {
-			step++
-		}
-		sample := image.NewNRGBA(image.Rect(0, 0, scaled.Width/step, scaled.Height/step))
-		for y := 0; y < scaled.Height/step; y++ {
-			so := y * step * scaled.Stride
-			do := y * sample.Stride
-			for x := 0; x < scaled.Width/step; x++ {
-				copy(sample.Pix[do+x*4:do+x*4+4], scaled.Pix[so+x*step*4:so+x*step*4+4])
-			}
-		}
-		src = sample
+// adaptive reports whether this encoder quantises with a median-cut palette.
+func (s *sixelEncoder) adaptive() bool {
+	if s.envMode != "" {
+		return s.envMode != "fixed"
 	}
+	return !sixelPaletteFixed.Load()
+}
 
-	pal := median.Quantizer(sixelMaxColors).Quantize(make(color.Palette, 0, sixelMaxColors), src)
+// adaptiveSixelPalette builds a median-cut palette, LUT and definitions. The
+// palette is built in linear light, then snapped to the sixel percent grid.
+func adaptiveSixelPalette(scaled *ImageSurface) ([][3]int32, []string, []uint8) {
+	// The histogram cut returns cluster means in sRGB already; snap them to
+	// the grid the terminal renders.
+	pal := sixelHistCut(sixelSample(scaled), sixelMaxColors)
 	palI := make([][3]int32, len(pal))
 	palDef := make([]string, len(pal))
 	for i, c := range pal {
-		r, g, b, _ := c.RGBA()
-		r8, g8, b8 := int32(r>>8), int32(g>>8), int32(b>>8)
-		palI[i] = [3]int32{r8, g8, b8}
-		palDef[i] = ";2;" + strconv.Itoa(int(r8)*100/255) +
-			";" + strconv.Itoa(int(g8)*100/255) +
-			";" + strconv.Itoa(int(b8)*100/255)
+		dr, pr := sixelSnap(c.R)
+		dg, pg := sixelSnap(c.G)
+		db, pb := sixelSnap(c.B)
+		palI[i] = [3]int32{int32(dr), int32(dg), int32(db)}
+		palDef[i] = ";2;" + strconv.Itoa(pr) +
+			";" + strconv.Itoa(pg) +
+			";" + strconv.Itoa(pb)
 	}
 	return palI, palDef, buildSixelLUT(palI)
 }
 
-// Reset is a no-op: sixel keeps no terminal-side image store, and the stale
-// regions of the previous frame are erased by the next Render, which knows
-// both the old and the new placement rectangles.
+// sixelSample views or box-averages the surface down to the median-cut budget
+// in sRGB. The histogram buckets are uniform in sRGB; building them from
+// linear-light values would collapse dark gradients into a handful of buckets
+// and band.
+func sixelSample(scaled *ImageSurface) *image.NRGBA {
+	w, h := scaled.Width, scaled.Height
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	if w*h <= sixelPaletteBudget {
+		// Surface pixels are straight RGBA, i.e. exactly NRGBA, so the
+		// histogram reads them without a copy.
+		return &image.NRGBA{Pix: scaled.Pix, Stride: scaled.Stride, Rect: image.Rect(0, 0, w, h)}
+	}
+	step := 2
+	for (w/step)*(h/step) > sixelPaletteBudget {
+		step++
+	}
+	sw, sh := w/step, h/step
+	out := image.NewNRGBA(image.Rect(0, 0, sw, sh))
+	n := step * step
+	for y := 0; y < sh; y++ {
+		for x := 0; x < sw; x++ {
+			var r, g, b int
+			for yy := y * step; yy < (y+1)*step; yy++ {
+				so := yy*scaled.Stride + x*step*4
+				for xx := 0; xx < step; xx++ {
+					o := so + xx*4
+					r += int(scaled.Pix[o])
+					g += int(scaled.Pix[o+1])
+					b += int(scaled.Pix[o+2])
+				}
+			}
+			d := (y*sw + x) * 4
+			out.Pix[d] = byte(r / n)
+			out.Pix[d+1] = byte(g / n)
+			out.Pix[d+2] = byte(b / n)
+			out.Pix[d+3] = 255
+		}
+	}
+	return out
+}
+
+// Reset is a no-op: the next Render erases the previous frame's regions.
 func (s *sixelEncoder) Reset(sb kittyBuffer) {}
 
 // Render replaces the currently visible placements with the given list.
 func (s *sixelEncoder) Render(sb kittyBuffer, list []ImagePlacement, cw, ch int) {
+	// A palette-mode change invalidates every encoded byte: drop the caches
+	// so the next frame re-quantises with the new palette.
+	if g := sixelPaletteGen.Load(); g != s.modeGen {
+		s.modeGen = g
+		s.cache = make(map[uint64]sixelCacheEntry)
+		s.order = s.order[:0]
+		s.fullCache = make(map[uint64]sixelFullRaster)
+		s.fullOrder = s.fullOrder[:0]
+	}
 	if s.cellSize != nil {
 		cw, ch = s.cellSize(cw, ch)
 	} else {
@@ -320,9 +434,8 @@ func (s *sixelEncoder) Render(sb kittyBuffer, list []ImagePlacement, cw, ch int)
 
 		s.writeCursor(sb, p.Row+1, p.Col+1)
 
-		// A whole-image raster at the placement's zoom covers any crop, so a
-		// zoomed-in pan re-emits a sub-rectangle instead of re-quantising.
-		// Fit views keep the string cache: they are one encode per surface.
+		// A whole-image raster at this zoom covers any crop, so a zoomed pan
+		// re-emits a sub-rectangle instead of re-quantising.
 		zoomed := sx != 0 || sy != 0 || sw != p.Surface.Width || sh != p.Surface.Height
 		if zoomed {
 			if fr := s.fullRaster(p.Surface, sx, sy, sw, sh, dw, dh); fr != nil {
@@ -363,11 +476,8 @@ func (s *sixelEncoder) cellRects(list []ImagePlacement) []sixelCellRect {
 	return out
 }
 
-// eraseStale paints a transparent image over every cell of the previous
-// frame that the new placements no longer cover, so the terminal does not
-// keep the old pixels on screen. The eraser is a DCS header with P2=1
-// transparency and no pixel data — terminals replace the old image cells
-// with nothing, showing the text grid again.
+// eraseStale paints a transparent DCS image over the previous frame's cells
+// that the new placements no longer cover.
 func (s *sixelEncoder) eraseStale(sb kittyBuffer, list []ImagePlacement, cw, ch int) {
 	if len(s.prevCells) == 0 {
 		return
@@ -425,9 +535,8 @@ func subtractCellRect(a, b sixelCellRect) []sixelCellRect {
 	return out
 }
 
-// EraseAll paints a transparent image over every placement of the previous
-// frame and forgets them. The renderer calls it when the protocol is about
-// to change, so the terminal does not keep the old pixels on screen.
+// EraseAll paints a transparent image over every previous placement and
+// forgets them; called when the protocol is about to change.
 func (s *sixelEncoder) EraseAll(sb kittyBuffer, cw, ch int) {
 	if len(s.prevCells) == 0 {
 		return
@@ -485,26 +594,16 @@ func (s *sixelEncoder) encode(surf *ImageSurface, sx, sy, sw, sh, dw, dh int) st
 
 	var sb strings.Builder
 	var scratch [16]byte
-	// Pre-size the builder; a wrong guess costs one growth instead of many.
+	// Pre-size; a wrong guess costs one growth instead of many.
 	sb.Grow(dw*dh/2 + 255*(dh/6/8+16) + 64)
-	// P2=1 keeps screen content behind transparent pixels; "1;1;W;H declares
-	// square pixels and the image extent.
+	// P2=1 keeps content behind transparent pixels; "1;1;W;H declares square pixels.
 	sb.WriteString("\x1bP0;1;8q\"1;1;")
 	sixelWriteInt(&sb, &scratch, dw)
 	sb.WriteByte(';')
 	sixelWriteInt(&sb, &scratch, dh)
 
 	idx := s.reuseIdx(dw * dh)
-	var palI [][3]int32
-	var palDef []string
-	if s.adaptive {
-		var lut []uint8
-		palI, palDef, lut = adaptiveSixelPalette(scaled)
-		sixelQuantizePal(scaled, idx, lut, palI)
-	} else {
-		palI, palDef = sixelPalI[:], sixelPalDef[:]
-		sixelQuantize(scaled, idx)
-	}
+	palDef := s.quantizeScaled(scaled, idx)
 	remap, regs := sixelRegisters(idx)
 	if len(regs) == 0 {
 		return ""
@@ -520,14 +619,13 @@ func (s *sixelEncoder) encode(surf *ImageSurface, sx, sy, sw, sh, dw, dh int) st
 }
 
 // fullRaster returns the whole-image raster for the placement's zoom, encoding
-// it when absent; nil when the raster would exceed sixelFullRasterCap, where
-// the per-crop path is cheaper. The crop must fit inside the raster.
+// it when absent; nil when it would exceed sixelFullRasterCap.
 func (s *sixelEncoder) fullRaster(surf *ImageSurface, sx, sy, sw, sh, dw, dh int) *sixelFullRaster {
 	if sw <= 0 || sh <= 0 {
 		return nil
 	}
-	// The cell grid scales each axis independently (dest cells round up), so
-	// the whole-image raster follows the same per-axis mapping.
+	// The cell grid scales each axis independently, so the raster follows the
+	// same per-axis mapping.
 	fullDw := int(float64(surf.Width)*float64(dw)/float64(sw) + 0.5)
 	fullDh := int(float64(surf.Height)*float64(dh)/float64(sh) + 0.5)
 	if fullDw < dw || fullDh < dh || fullDw*fullDh > sixelFullRasterCap {
@@ -559,33 +657,21 @@ func (s *sixelEncoder) encodeFull(surf *ImageSurface, fullDw, fullDh int) *sixel
 		return nil
 	}
 	idx := make([]byte, fullDw*fullDh)
-	stripes := s.encodeStripes(scaled, idx, fullDw, fullDh)
-	if len(stripes) == 0 {
+	st, ok := s.encodeStripe(scaled, idx)
+	if !ok {
 		return nil
 	}
-	return &sixelFullRaster{idx: idx, stripes: stripes, dw: fullDw, dh: fullDh}
+	return &sixelFullRaster{idx: idx, stripe: st, dw: fullDw, dh: fullDh}
 }
 
-// encodeStripes quantises scaled into idx with one palette spanning the whole
-// raster. The name is kept because the raster the pan path re-emits from is
-// still a stripe list; it always has a single entry.
-func (s *sixelEncoder) encodeStripes(scaled *ImageSurface, idx []byte, dw, dh int) []sixelStripe {
-	nbands := (dh + 5) / 6
-	var palI [][3]int32
-	var palDef []string
-	if s.adaptive {
-		var lut []uint8
-		palI, palDef, lut = adaptiveSixelPalette(scaled)
-		sixelQuantizePal(scaled, idx, lut, palI)
-	} else {
-		palI, palDef = sixelPalI[:], sixelPalDef[:]
-		sixelQuantize(scaled, idx)
-	}
+// encodeStripe quantises scaled into idx with one palette spanning the raster.
+func (s *sixelEncoder) encodeStripe(scaled *ImageSurface, idx []byte) (sixelStripe, bool) {
+	palDef := s.quantizeScaled(scaled, idx)
 	remap, regs := sixelRegisters(idx)
 	if len(regs) == 0 {
-		return nil
+		return sixelStripe{}, false
 	}
-	return []sixelStripe{{regs: regs, remap: remap, palDef: palDef, band0: 0, band1: nbands}}
+	return sixelStripe{regs: regs, remap: remap, palDef: palDef}, true
 }
 
 // sixelQuantize maps the surface to the fixed-palette indices with
@@ -594,11 +680,21 @@ func sixelQuantize(surf *ImageSurface, idx []byte) {
 	sixelQuantizePal(surf, idx, sixelLUT[:], sixelPalI[:])
 }
 
-// sixelQuantizePal is sixelQuantize with the palette's LUT and colours
-// injected so adaptive palettes reuse the same dithering. Transparent pixels
+// quantizeScaled dithers scaled into idx for the live palette mode, returning
+// the palette definitions for the register header.
+func (s *sixelEncoder) quantizeScaled(scaled *ImageSurface, idx []byte) []string {
+	if s.adaptive() {
+		palI, palDef, lut := adaptiveSixelPalette(scaled)
+		sixelQuantizePal(scaled, idx, lut, palI)
+		return palDef
+	}
+	sixelQuantize(scaled, idx)
+	return sixelPalDef[:]
+}
+
+// sixelQuantizePal dithers with the given LUT and palette. Transparent pixels
 // become the sentinel and neither receive nor diffuse error. Rows are scanned
-// alternately left-to-right and right-to-left (serpentine), which cancels the
-// diagonal streaks a one-directional scan leaves in gradients at no extra cost.
+// serpentine, which cancels the diagonal streaks a one-directional scan leaves.
 func sixelQuantizePal(surf *ImageSurface, idx []byte, lut []uint8, palI [][3]int32) {
 	w, h := surf.Width, surf.Height
 	pix, stride, opaque := surf.Pix, surf.Stride, surf.Opaque
@@ -654,9 +750,7 @@ func sixelQuantizePal(surf *ImageSurface, idx []byte, lut []uint8, palI [][3]int
 			}
 		}
 		cur, next = next, cur
-		for i := range next {
-			next[i] = [3]int32{}
-		}
+		clear(next)
 	}
 }
 
@@ -690,10 +784,9 @@ func lutIndex(r, g, b byte) int {
 	return int(r>>3)<<10 | int(g>>3)<<5 | int(b>>3)
 }
 
-// sixelRegisters compacts the palette to the entries the image actually uses
-// and returns, for each palette index, its compact register number. Register
-// 0 is reserved: the DEC/libSixel convention treats colour 0 as transparent
-// under P2=1, so real colours start at 1.
+// sixelRegisters compacts the palette to the entries the image uses, returning
+// each palette index's register number. Register 0 is reserved (colour 0 is
+// transparent under P2=1), so real colours start at 1.
 func sixelRegisters(idx []byte) (remap []int, regs []int) {
 	var used [256]bool
 	for _, v := range idx {
@@ -715,13 +808,12 @@ func sixelRegisters(idx []byte) (remap []int, regs []int) {
 	return remap, regs
 }
 
-// sixelEmitData turns quantised pixels into sixel scanlines: one pass per
-// colour register per band so each character carries one colour, RLE-compressed.
+// sixelEmitData turns quantised pixels into RLE-compressed scanlines, one pass
+// per register per band.
 func (s *sixelEncoder) sixelEmitData(sb *strings.Builder, idx []byte, remap []int, nreg, dw, dh int) {
 	nbands := (dh + 5) / 6
 	workers := scaleWorkers
-	// Bands are independent apart from the '-' separator, so they can run in
-	// parallel; small rasters stay serial, where goroutine setup dominates.
+	// Bands are independent apart from the '-' separator; small rasters stay serial.
 	if nbands < 2*workers {
 		sixelEmitBands(sb, idx, remap, nreg, dw, dh, 0, nbands,
 			s.reuseEmitBits(dw*(nreg+1)), s.reuseEmitUsed(nreg+1))
@@ -763,178 +855,40 @@ func (s *sixelEncoder) sixelEmitData(sb *strings.Builder, idx []byte, remap []in
 // band but the global first, so splitting across workers matches the serial
 // pass byte for byte.
 func sixelEmitBands(sb *strings.Builder, idx []byte, remap []int, nreg, dw, dh, b0, b1 int, bits []byte, bandUsed []bool) {
-	var scratch [16]byte
 	for band := b0; band < b1; band++ {
 		if band > 0 {
 			sb.WriteByte('-')
 		}
 		clear(bits)
-		for i := range bandUsed {
-			bandUsed[i] = false
-		}
-		for p := 0; p < 6; p++ {
-			y := band*6 + p
-			if y >= dh {
-				break
-			}
-			mask := byte(1 << uint(p))
-			row := idx[y*dw : (y+1)*dw]
-			for x := 0; x < dw; x++ {
-				if r := remap[row[x]]; r >= 0 {
-					bits[r*dw+x] |= mask
-					bandUsed[r] = true
-				}
-			}
-		}
-
-		first := true
-		for r := 1; r <= nreg; r++ {
-			if !bandUsed[r] {
-				continue
-			}
-			if !first {
-				sb.WriteByte('$')
-			}
-			first = false
-			sb.WriteByte('#')
-			sixelWriteInt(sb, &scratch, r)
-			base := r * dw
-			// Blank columns still advance the sixel cursor, so each gap needs a
-			// zero-bit character or everything to the right shifts left and the
-			// picture tears into diagonal stripes. Trailing blanks can be
-			// skipped: the following '$' or '-' returns the cursor to the edge.
-			end := dw
-			for end > 0 && bits[base+end-1] == 0 {
-				end--
-			}
-			var ch byte
-			cnt := 0
-			for x := 0; x < end; x++ {
-				b := bits[base+x]
-				if b != ch {
-					if cnt > 0 {
-						sixelRun(sb, ch, cnt)
-					}
-					ch = b
-					cnt = 0
-				}
-				cnt++
-			}
-			if cnt > 0 {
-				sixelRun(sb, ch, cnt)
-			}
-		}
+		clear(bandUsed)
+		sixelBuildBand(bits, bandUsed, idx, dw, remap, band*6, min(band*6+6, dh), 0, dw, dw)
+		sixelEmitBandRLE(sb, bits, bandUsed, nreg, dw)
 	}
 }
 
-// sixelStripe is one horizontal palette region of a raster: the registers
-// used within its bands and their compact numbering. Stripe palettes are
-// emitted (re)defined when a band enters the stripe, so each tile of the
-// image gets colours concentrated on its own content.
-type sixelStripe struct {
-	regs   []int
-	remap  []int
-	palDef []string
-	band0  int
-	band1  int
-}
-
-// sixelFullRaster is the quantised whole image at one zoom level: the visible
-// crop of a placement is a sub-rectangle of it, so panning re-emits bytes
-// instead of re-quantising.
-type sixelFullRaster struct {
-	idx     []byte
-	stripes []sixelStripe
-	dw, dh  int
-}
-
-// emitFullRect emits the sub-rectangle of the whole-image raster that the
-// placement's crop covers, as a fresh raster at the placement's size.
-func (s *sixelEncoder) emitFullRect(sb kittyBuffer, fr *sixelFullRaster, sx, sy, sw, sh, dw, dh int) {
-	x0 := int(float64(sx)*float64(dw)/float64(sw) + 0.5)
-	y0 := int(float64(sy)*float64(dh)/float64(sh) + 0.5)
-	x1 := min(x0+dw, fr.dw)
-	y1 := min(y0+dh, fr.dh)
-	if x0 < 0 {
-		x0 = 0
-	}
-	if y0 < 0 {
-		y0 = 0
-	}
-	if x1-x0 <= 0 || y1-y0 <= 0 {
-		return
-	}
-	sb.WriteString("\x1bP0;1;8q\"1;1;")
-	sixelWriteCoord(sb, x1-x0)
-	sb.WriteByte(';')
-	sixelWriteCoord(sb, y1-y0)
-	s.sixelEmitRectData(sb, fr, x0, y0, x1, y1)
-	sb.WriteString("\x1b\\")
-}
-
-// sixelEmitRectData emits the bands of fr that intersect [y0,y1), each band's
-// data restricted to columns [x0,x1) and using its stripe's palette, so the
-// raster a terminal receives is exactly the visible rectangle. Bands are
-// numbered from the top of the visible rectangle, not of the whole image:
-// the first band covers rows [y0, y0+6) and lands on raster rows 0..5.
-// Stripe register definitions are emitted when a band enters a new stripe.
-func (s *sixelEncoder) sixelEmitRectData(sb kittyBuffer, fr *sixelFullRaster, x0, y0, x1, y1 int) {
-	nbands := (y1 - y0 + 5) / 6
-	curStripe := -1
-	si := 0
-	for band := 0; band < nbands; band++ {
-		f0 := y0 + band*6
-		f1 := min(f0+6, y1)
-		for si < len(fr.stripes) && fr.stripes[si].band1*6 <= f0 {
-			si++
-		}
-		if si >= len(fr.stripes) {
-			break
-		}
-		if band > 0 {
-			sb.WriteByte('-')
-		}
-		if si != curStripe {
-			for _, p := range fr.stripes[si].regs {
-				sb.WriteByte('#')
-				sixelWriteCoord(sb, fr.stripes[si].remap[p])
-				sb.WriteString(fr.stripes[si].palDef[p])
-			}
-			curStripe = si
-		}
-		s.sixelEmitRectBand(sb, fr, &fr.stripes[si], x0, x1, f0, f1)
-	}
-}
-
-// sixelEmitRectBand emits one band of the visible sub-rectangle: the bit
-// planes of the stripe's registers restricted to columns [x0,x1) and rows
-// [f0,f1) of the whole-image raster, drawn as rows 0..f1-f0-1 of the band.
-func (s *sixelEncoder) sixelEmitRectBand(sb kittyBuffer, fr *sixelFullRaster, st *sixelStripe, x0, x1, f0, f1 int) {
-	nreg := len(st.regs)
-	dw := x1 - x0
-	bits := s.reuseEmitBits(dw * (nreg + 1))
-	bandUsed := s.reuseEmitUsed(nreg + 1)
-	clear(bits)
-	for i := range bandUsed {
-		bandUsed[i] = false
-	}
-	for p := 0; p < 6; p++ {
-		yy := f0 + p
-		if yy >= f1 {
-			break
-		}
+// sixelBuildBand fills the bit planes and used marks for one band: the rows
+// [y0,y1) of buf (row width rowW) restricted to columns [x0,x1), packed into
+// dw output columns.
+func sixelBuildBand(bits []byte, used []bool, buf []byte, rowW int, remap []int, y0, y1, x0, x1, dw int) {
+	for p, y := 0, y0; y < y1; p, y = p+1, y+1 {
 		mask := byte(1 << uint(p))
-		row := fr.idx[yy*fr.dw : yy*fr.dw+fr.dw]
+		row := buf[y*rowW : y*rowW+rowW]
 		for x := x0; x < x1; x++ {
-			if r := st.remap[row[x]]; r >= 0 {
-				bits[r*dw+(x-x0)] |= mask
-				bandUsed[r] = true
+			if c := remap[row[x]]; c >= 0 {
+				bits[c*dw+x-x0] |= mask
+				used[c] = true
 			}
 		}
 	}
+}
+
+// sixelEmitBandRLE writes one band's register separators and RLE runs from its
+// bit planes. Trailing blanks are skipped (the following '$' or '-' returns the
+// cursor to the edge); interior gaps must emit a zero-bit run.
+func sixelEmitBandRLE(sb kittyBuffer, bits []byte, used []bool, nreg, dw int) {
 	first := true
 	for r := 1; r <= nreg; r++ {
-		if !bandUsed[r] {
+		if !used[r] {
 			continue
 		}
 		if !first {
@@ -965,6 +919,81 @@ func (s *sixelEncoder) sixelEmitRectBand(sb kittyBuffer, fr *sixelFullRaster, st
 			sixelRun(sb, ch, cnt)
 		}
 	}
+}
+
+// sixelStripe is one palette region of a raster: the registers it uses and
+// their compact numbering.
+type sixelStripe struct {
+	regs   []int
+	remap  []int
+	palDef []string
+}
+
+// sixelFullRaster is the quantised whole image at one zoom level: the visible
+// crop of a placement is a sub-rectangle of it, so panning re-emits bytes
+// instead of re-quantising.
+type sixelFullRaster struct {
+	idx    []byte
+	stripe sixelStripe
+	dw, dh int
+}
+
+// emitFullRect emits the sub-rectangle of the whole-image raster that the
+// placement's crop covers, as a fresh raster at the placement's size.
+func (s *sixelEncoder) emitFullRect(sb kittyBuffer, fr *sixelFullRaster, sx, sy, sw, sh, dw, dh int) {
+	x0 := int(float64(sx)*float64(dw)/float64(sw) + 0.5)
+	y0 := int(float64(sy)*float64(dh)/float64(sh) + 0.5)
+	x1 := min(x0+dw, fr.dw)
+	y1 := min(y0+dh, fr.dh)
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1-x0 <= 0 || y1-y0 <= 0 {
+		return
+	}
+	sb.WriteString("\x1bP0;1;8q\"1;1;")
+	sixelWriteCoord(sb, x1-x0)
+	sb.WriteByte(';')
+	sixelWriteCoord(sb, y1-y0)
+	s.sixelEmitRectData(sb, fr, x0, y0, x1, y1)
+	sb.WriteString("\x1b\\")
+}
+
+// sixelEmitRectData emits the bands of fr that intersect [y0,y1), each band's
+// data restricted to columns [x0,x1). Bands are numbered from the top of the
+// visible rectangle: the first band covers rows [y0, y0+6) and lands on raster
+// rows 0..5. The palette is defined once before the first band.
+func (s *sixelEncoder) sixelEmitRectData(sb kittyBuffer, fr *sixelFullRaster, x0, y0, x1, y1 int) {
+	st := &fr.stripe
+	for _, p := range st.regs {
+		sb.WriteByte('#')
+		sixelWriteCoord(sb, st.remap[p])
+		sb.WriteString(st.palDef[p])
+	}
+	for band := 0; band < (y1-y0+5)/6; band++ {
+		f0 := y0 + band*6
+		if band > 0 {
+			sb.WriteByte('-')
+		}
+		s.sixelEmitRectBand(sb, fr, st, x0, x1, f0, min(f0+6, y1))
+	}
+}
+
+// sixelEmitRectBand emits one band of the visible sub-rectangle: the bit
+// planes of the stripe's registers restricted to columns [x0,x1) and rows
+// [f0,f1) of the whole-image raster.
+func (s *sixelEncoder) sixelEmitRectBand(sb kittyBuffer, fr *sixelFullRaster, st *sixelStripe, x0, x1, f0, f1 int) {
+	nreg := len(st.regs)
+	dw := x1 - x0
+	bits := s.reuseEmitBits(dw * (nreg + 1))
+	bandUsed := s.reuseEmitUsed(nreg + 1)
+	clear(bits)
+	clear(bandUsed)
+	sixelBuildBand(bits, bandUsed, fr.idx, fr.dw, st.remap, f0, f1, x0, x1, dw)
+	sixelEmitBandRLE(sb, bits, bandUsed, nreg, dw)
 }
 
 // sixelRun writes one sixel character (or a repeat introducer) for cnt

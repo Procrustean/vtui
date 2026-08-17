@@ -359,21 +359,33 @@ func TestGraphicsLayerDirtyUnder(t *testing.T) {
 	var g GraphicsLayer
 	g.Add(ImagePlacement{Surface: NewImageSurface(1, 1), Col: 2, Row: 1, Cols: 3, Rows: 2})
 
-	if g.DirtyUnder(buf, shadow, w, h) {
+	if g.DirtyUnder(buf, shadow, w, h, nil) {
 		t.Error("identical buffers must not be dirty")
 	}
 
 	buf[0*w+0].Char = 'x'
-	if g.DirtyUnder(buf, shadow, w, h) {
+	if g.DirtyUnder(buf, shadow, w, h, nil) {
 		t.Error("change outside the image must be ignored")
 	}
 
 	buf[1*w+3].Char = 'y'
-	if !g.DirtyUnder(buf, shadow, w, h) {
+	if !g.DirtyUnder(buf, shadow, w, h, nil) {
 		t.Error("change under the image must be reported")
 	}
 
-	if g.DirtyUnder(buf[:3], shadow[:3], w, h) {
+	if g.DirtyUnder(buf[:3], shadow[:3], w, h, nil) {
 		t.Error("undersized buffers must not report dirt")
+	}
+
+	// A repaint inside a text-above rect is re-asserted as text after the
+	// image, so it must not force the raster out again (an animated toast
+	// would otherwise re-emit the whole image every tick).
+	buf[1*w+3].Char = 'z'
+	shadow[1*w+3].Char = 'w'
+	if g.DirtyUnder(buf, shadow, w, h, []Rect{{X1: 3, Y1: 1, X2: 4, Y2: 1}}) {
+		t.Error("change inside a text-above rect must be ignored")
+	}
+	if !g.DirtyUnder(buf, shadow, w, h, []Rect{{X1: 4, Y1: 1, X2: 5, Y2: 1}}) {
+		t.Error("change outside the text-above rect must still be reported")
 	}
 }
